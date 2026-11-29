@@ -18,6 +18,8 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 CACHE_SECONDS = 30 * 60
+# Misses expire sooner: the free plan only lists a flight once it's close to departure.
+MISS_CACHE_SECONDS = 10 * 60
 DEFAULT_MONTHLY_LIMIT = 90  # leave headroom under the free plan's 100 requests
 TIMEOUT_SECONDS = 8
 LIVE_WINDOW = timedelta(days=1)
@@ -90,13 +92,33 @@ class FlightLookupLimited(FlightStatusError):
     pass
 
 
+def cache_key_for(flight):
+    return f'flight-status:v3:{flight.flight_number}:{flight.flight_date.isoformat()}'
+
+
+def _normalise_code(code):
+    return (code or '').replace(' ', '').upper()
+
+
+def _pick_record(records, flight):
+    """Pick the operating flight among same-day results, which also include codeshares."""
+    wanted = flight.flight_date.isoformat()
+    same_day = [r for r in records if r.get('flight_date') == wanted]
+    number = _normalise_code(flight.flight_number)
+    exact = next((r for r in same_day if _normalise_code((r.get('flight') or {}).get('iata')) == number), None)
+    if exact:
+        return exact
+    operating = next((r for r in same_day if not (r.get('flight') or {}).get('codeshared')), None)
+    return operating or (same_day[0] if same_day else None)
+
+
 def get_flight_status(flight, *, rate_limit=None):
     """Return a status dict for a trips.Flight, or None if no matching flight was found."""
     api_key = getattr(settings, 'FLIGHT_API_KEY', '')
     if not api_key:
         raise FlightStatusError('Live flight status is not configured.')
 
-    cache_key = f'flight-status:v2:{flight.flight_number}:{flight.flight_date.isoformat()}'
+    cache_key = cache_key_for(flight)
     cached = cache.get(cache_key)
     if cached is not None:
         return cached or None  # {} caches "not found"
@@ -127,8 +149,7 @@ def get_flight_status(flight, *, rate_limit=None):
             raise FlightStatusError('The flight status limit has been reached for now.')
         raise FlightStatusError('The flight status service returned an error.')
 
-    wanted = flight.flight_date.isoformat()
-    match = next((r for r in payload.get('data') or [] if r.get('flight_date') == wanted), None)
+    match = _pick_record(payload.get('data') or [], flight)
     result = _summarise(match) if match else {}
-    cache.set(cache_key, result, CACHE_SECONDS)
+    cache.set(cache_key, result, CACHE_SECONDS if result else MISS_CACHE_SECONDS)
     return result or None

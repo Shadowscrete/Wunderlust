@@ -349,7 +349,7 @@ def flight_status(request, trip_id, flight_id):
     except FlightStatusError as exc:
         return JsonResponse({'ok': False, 'message': str(exc)}, status=502)
     if status is None:
-        return JsonResponse({'ok': True, 'tracked': True, 'found': False, 'message': 'No live data for this flight yet.'})
+        return JsonResponse({'ok': True, 'tracked': True, 'found': False, 'message': 'No live data yet — status usually appears once the flight is close to departure.'})
     return JsonResponse({'ok': True, 'tracked': True, 'found': True, 'status': status})
 
 

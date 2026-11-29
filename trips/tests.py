@@ -250,9 +250,61 @@ class AdminPanelTests(TestCase):
         url = reverse('flight_status', args=[self.trip.pk, flight.pk])
         with override_settings(FLIGHT_API_KEY='test'), patch('trips.views.rate_limited', return_value=True) as limit:
             self.assertEqual(self.client.get(url).status_code, 429)
-            cache.set(f'flight-status:v2:SQ123:{today.isoformat()}', {})
+            cache.set(f'flight-status:v3:SQ123:{today.isoformat()}', {})
             self.assertFalse(self.client.get(url).json()['found'])
             self.assertEqual(limit.call_count, 1)
+
+    def _flight_payload(self, flight_date, *records):
+        import json
+        from io import BytesIO
+
+        data = [{'flight_date': flight_date, 'flight_status': 'active', 'flight': flight,
+                 'airline': {'name': airline}, 'departure': {}, 'arrival': {}} for flight, airline in records]
+        return BytesIO(json.dumps({'data': data}).encode())
+
+    def test_flight_status_prefers_operating_flight_over_codeshares(self):
+        from django.test import override_settings
+        from unittest.mock import patch
+        from .flight_status import get_flight_status
+
+        today = timezone.localdate()
+        flight = self.trip.flights.create(carrier_code='AA', number='100', flight_date=today)
+        payload = self._flight_payload(
+            today.isoformat(),
+            ({'iata': 'UL2026', 'codeshared': {'flight_iata': 'aa100'}}, 'SriLankan Airlines'),
+            ({'iata': 'BA1511', 'codeshared': {'flight_iata': 'aa100'}}, 'British Airways'),
+            ({'iata': 'AA100', 'codeshared': None}, 'American Airlines'),
+        )
+        with override_settings(FLIGHT_API_KEY='test'), patch('trips.flight_status.urlopen', return_value=payload):
+            self.assertEqual(get_flight_status(flight)['airline'], 'American Airlines')
+
+    def test_flight_status_falls_back_to_non_codeshare_record(self):
+        from django.test import override_settings
+        from unittest.mock import patch
+        from .flight_status import get_flight_status
+
+        today = timezone.localdate()
+        flight = self.trip.flights.create(carrier_code='QF', number='1', flight_date=today)
+        payload = self._flight_payload(
+            today.isoformat(),
+            ({'iata': 'EK5001', 'codeshared': {'flight_iata': 'qf1'}}, 'Emirates'),
+            ({'iata': 'QF0001', 'codeshared': None}, 'Qantas'),
+        )
+        with override_settings(FLIGHT_API_KEY='test'), patch('trips.flight_status.urlopen', return_value=payload):
+            self.assertEqual(get_flight_status(flight)['airline'], 'Qantas')
+
+    def test_flight_status_misses_use_short_cache(self):
+        from django.test import override_settings
+        from unittest.mock import patch
+        from . import flight_status
+
+        today = timezone.localdate()
+        flight = self.trip.flights.create(carrier_code='SQ', number='321', flight_date=today)
+        payload = self._flight_payload((today - timedelta(days=1)).isoformat(), ({'iata': 'SQ321'}, 'Singapore Airlines'))
+        with override_settings(FLIGHT_API_KEY='test'), patch('trips.flight_status.urlopen', return_value=payload), \
+                patch.object(flight_status.cache, 'set', wraps=flight_status.cache.set) as cache_set:
+            self.assertIsNone(flight_status.get_flight_status(flight))
+        cache_set.assert_any_call(flight_status.cache_key_for(flight), {}, flight_status.MISS_CACHE_SECONDS)
 
     def test_report_notifies_admin_and_counts_show(self):
         self.login(self.bob)

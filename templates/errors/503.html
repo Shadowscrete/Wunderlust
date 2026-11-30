@@ -1,6 +1,9 @@
 {% extends 'errors/base.html' %}
 {% block title %}Temporarily unavailable{% endblock %}
-{% block code %}ERROR 503{% endblock %}
-{% block heading %}We’re having trouble connecting{% endblock %}
-{% block message %}Wunderlust can’t reach its database right now. This is usually brief, so please try again in a minute.{% endblock %}
-{% block actions %}<button class="btn btn-primary" type="button" data-reload>Try again</button>{% endblock %}
+{% block code %}503{% endblock %}
+{% block heading %}Wunderlust is temporarily unavailable{% endblock %}
+{% block message %}Wait a minute, then try loading this page again.{% endblock %}
+{% block actions %}
+    <button class="btn btn-primary" type="button" data-reload hidden>Try again</button>
+    <a class="btn" href="/">Go to home page</a>
+{% endblock %}

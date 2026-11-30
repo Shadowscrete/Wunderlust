@@ -1,34 +1,175 @@
-{# Self-contained on purpose: error pages must render even when the database, static files or context processors are what broke. #}
+{# Keep the error page usable without static assets or database access. #}
 <!doctype html>
 <html lang="en">
 <head>
+    {% include 'includes/vercel_analytics.html' %}
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex">
     <title>{% block title %}Something went wrong{% endblock %} | Wunderlust</title>
     <style>
-        :root{--bg:#f5f3ed;--card:#fffdf8;--ink:#1f2a24;--muted:#6b726c;--line:#e4e0d5;--accent:#2f5d50}
-        @media (prefers-color-scheme:dark){:root{--bg:#141815;--card:#1c211d;--ink:#eef0ea;--muted:#a3aaa3;--line:#2c332d;--accent:#8cc2ae}}
-        *{box-sizing:border-box}
-        body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:16px/1.55 "DM Sans",system-ui,-apple-system,"Segoe UI",sans-serif}
-        main{width:100%;max-width:520px;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:40px 32px;text-align:center}
-        .brand{font:600 20px Georgia,"Playfair Display",serif;color:var(--ink);text-decoration:none}
-        .code{margin:28px 0 4px;font:700 13px/1 system-ui,sans-serif;letter-spacing:.14em;color:var(--muted)}
-        h1{margin:0 0 12px;font:600 30px/1.2 Georgia,"Playfair Display",serif}
-        p{margin:0 auto 24px;max-width:40ch;color:var(--muted)}
-        .actions{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
-        .btn{display:inline-block;padding:11px 20px;border-radius:999px;font:600 14px inherit;font-family:inherit;text-decoration:none;border:1px solid var(--accent);color:var(--accent);background:transparent;cursor:pointer}
-        .btn-primary{background:var(--accent);color:var(--card)}
+        :root {
+            color-scheme: light dark;
+            --paper: #f5f3ed;
+            --ink: #23362e;
+            --muted: #505a51;
+            --rule: #c3c8bc;
+            --panel: #23362e;
+            --panel-ink: #e2ead8;
+            --button: #345440;
+            --button-hover: #23362e;
+            --button-ink: #fff;
+            --serif: Georgia, serif;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --paper: #161e19;
+                --ink: #eef2e9;
+                --muted: #b8c4b8;
+                --rule: #56695c;
+                --panel: #293e32;
+                --button: #c5d7bf;
+                --button-hover: #e2ead8;
+                --button-ink: #18271e;
+            }
+        }
+
+        * { box-sizing: border-box; }
+        body {
+            width: min(100% - 2 * clamp(1.25rem, 6vw, 5rem), 68rem);
+            min-height: 100vh;
+            min-height: 100svh;
+            margin: 0 auto;
+            display: flex;
+            flex-direction: column;
+            background: var(--paper);
+            color: var(--ink);
+            font: 1rem/1.6 system-ui, sans-serif;
+        }
+        header { padding-block: 1rem; border-bottom: 1px solid var(--rule); }
+        .brand {
+            display: inline-flex;
+            align-items: center;
+            gap: .625rem;
+            min-height: 44px;
+            color: inherit;
+            font-weight: 650;
+            letter-spacing: -.025em;
+            text-decoration: none;
+        }
+        .brand-symbol {
+            display: grid;
+            place-items: center;
+            width: 1.875rem;
+            height: 1.875rem;
+            border: 1px solid currentColor;
+            border-radius: 50%;
+            font: italic 1rem var(--serif);
+        }
+        main {
+            flex: 1;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+            align-content: center;
+            justify-items: center;
+            padding-block: clamp(2rem, 7vw, 6rem);
+        }
+        .status {
+            display: grid;
+            place-items: center;
+            width: min(100%, 27rem);
+            min-height: 12rem;
+            margin: 0;
+            padding: 1rem;
+            background: var(--panel);
+            color: var(--panel-ink);
+        }
+        .status-code {
+            padding-block: .18em;
+            border-block: 1px solid currentColor;
+            font: italic clamp(4rem, 11vw, 9rem)/1 var(--serif);
+            letter-spacing: -.05em;
+        }
+        .visually-hidden {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            overflow: hidden;
+            clip-path: inset(50%);
+            white-space: nowrap;
+        }
+        .details { padding-top: clamp(1.75rem, 5vw, 2.5rem); text-align: center; }
+        h1 {
+            margin: 0;
+            font: 400 clamp(2.25rem, 4.6vw, 4.25rem)/1.05 var(--serif);
+            letter-spacing: -.045em;
+            overflow-wrap: anywhere;
+        }
+        .message { max-width: 42ch; margin: 1rem auto 1.5rem; color: var(--muted); }
+        .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .625rem; }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 48px;
+            padding: .6rem 1rem;
+            border: 1px solid var(--rule);
+            border-radius: 4px;
+            background: transparent;
+            color: var(--ink);
+            font: inherit;
+            font-weight: 650;
+            text-align: center;
+            text-decoration: none;
+            cursor: pointer;
+        }
+        .btn:hover { border-color: currentColor; }
+        .btn-primary { background: var(--button); border-color: var(--button); color: var(--button-ink); }
+        .btn-primary:hover { background: var(--button-hover); border-color: var(--button-hover); }
+        :focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
+        [hidden] { display: none; }
+
+        @media (max-width: 42rem) {
+            .status { min-height: 8rem; }
+        }
     </style>
 </head>
 <body>
-    <main>
-        <a class="brand" href="/">Wunderlust</a>
-        <p class="code">{% block code %}ERROR{% endblock %}</p>
-        <h1>{% block heading %}Something went wrong{% endblock %}</h1>
-        <p>{% block message %}Please try again in a moment.{% endblock %}</p>
-        <div class="actions">{% block actions %}<button class="btn" type="button" data-go-back>Go back</button><a class="btn btn-primary" href="/dashboard/">Go to dashboard</a>{% endblock %}</div>
+    <header>
+        <a class="brand" href="/">
+            <span class="brand-symbol" aria-hidden="true">W</span>
+            Wunderlust
+        </a>
+    </header>
+    <main aria-labelledby="error-heading">
+        <p class="status">
+            <span class="status-code"><span class="visually-hidden">Error </span>{% block code %}500{% endblock %}</span>
+        </p>
+        <div class="details">
+            <h1 id="error-heading">{% block heading %}Something went wrong{% endblock %}</h1>
+            <p class="message">{% block message %}Please try again in a moment.{% endblock %}</p>
+            <div class="actions">
+                {% block actions %}
+                    <a class="btn btn-primary" href="/dashboard/">Go to dashboard</a>
+                    <button class="btn" type="button" data-go-back hidden>Go back</button>
+                {% endblock %}
+            </div>
+        </div>
     </main>
-    <script nonce="{{ csp_nonce }}">document.addEventListener('click',function(e){var t=e.target.closest('[data-go-back],[data-reload]');if(!t)return;if(t.hasAttribute('data-reload')){location.reload()}else if(history.length>1){history.back()}else{location.assign('/')}});</script>
+    <script nonce="{{ csp_nonce }}">
+        document.querySelectorAll('[data-go-back], [data-reload]').forEach(function (button) {
+            button.addEventListener('click', function () {
+                if (button.hasAttribute('data-reload')) {
+                    location.reload();
+                } else if (history.length > 1) {
+                    history.back();
+                } else {
+                    location.assign('/');
+                }
+            });
+            button.hidden = false;
+        });
+    </script>
 </body>
 </html>

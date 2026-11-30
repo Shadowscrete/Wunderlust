@@ -1,5 +1,5 @@
 {% extends 'errors/base.html' %}
 {% block title %}Bad request{% endblock %}
-{% block code %}ERROR 400{% endblock %}
-{% block heading %}That request didn’t make sense{% endblock %}
-{% block message %}Something in the link or form was malformed. Go back and try again.{% endblock %}
+{% block code %}400{% endblock %}
+{% block heading %}We couldn't process that request{% endblock %}
+{% block message %}If you followed a link, check the address. If you submitted a form, go back and check your entries.{% endblock %}

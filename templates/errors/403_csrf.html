@@ -1,6 +1,9 @@
 {% extends 'errors/base.html' %}
-{% block title %}Session expired{% endblock %}
-{% block code %}SESSION EXPIRED{% endblock %}
+{% block title %}Form expired{% endblock %}
+{% block code %}403{% endblock %}
 {% block heading %}This form has expired{% endblock %}
-{% block message %}For your security, forms stop working after a while or after signing in elsewhere. Reload the page and submit it again.{% endblock %}
-{% block actions %}<button class="btn" type="button" data-go-back>Go back</button><a class="btn btn-primary" href="/accounts/login/">Sign in again</a>{% endblock %}
+{% block message %}Go back and refresh the form before submitting it again.{% endblock %}
+{% block actions %}
+    <button class="btn btn-primary" type="button" data-go-back hidden>Back to form</button>
+    <a class="btn" href="/accounts/login/">Sign in again</a>
+{% endblock %}

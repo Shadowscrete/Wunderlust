@@ -1,9 +1,11 @@
+from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 
 from django.core.validators import MinValueValidator, RegexValidator
 from django.conf import settings
 from django.db import models
-from django.db.models import F, Q
+from django.db.models import Case, F, Q, Value, When
+from django.utils import timezone
 from django.utils.crypto import get_random_string
 
 
@@ -43,7 +45,6 @@ class Trip(models.Model):
 
     def status_for_dates(self, today=None):
         """The status this trip should have from its dates (Cancelled stays Cancelled)."""
-        from django.utils import timezone
         today = today or timezone.localdate()
         if self.status == self.Status.CANCELLED:
             return self.status
@@ -292,14 +293,67 @@ class NotificationRead(models.Model):
         constraints = [models.UniqueConstraint(fields=('notification', 'user'), name='unique_notification_read')]
 
 
+def _trip_status_advancement(trip, today):
+    status = trip.status_for_dates(today)
+    if status == Trip.Status.COMPLETED and trip.status in (
+        Trip.Status.PLANNING, Trip.Status.READY, Trip.Status.IN_PROGRESS,
+    ):
+        return status
+    if status == Trip.Status.IN_PROGRESS and trip.status in (Trip.Status.PLANNING, Trip.Status.READY):
+        return status
+    return None
+
+
+def advance_trip_status(trip):
+    today = timezone.localdate()
+    status = _trip_status_advancement(trip, today)
+    if status and Trip.objects.filter(
+        pk=trip.pk, status=trip.status, start_date=trip.start_date, end_date=trip.end_date,
+    ).update(status=status):
+        trip.status = status
+
+
+def advance_trip_statuses(trips):
+    today = timezone.localdate()
+    completed = []
+    started = []
+    for trip in trips:
+        status = _trip_status_advancement(trip, today)
+        if status == Trip.Status.COMPLETED:
+            completed.append(trip)
+        elif status == Trip.Status.IN_PROGRESS:
+            started.append(trip)
+    pending = (Trip.Status.PLANNING, Trip.Status.READY)
+    finish = Q(pk__in=[trip.pk for trip in completed], end_date__lt=today,
+               status__in=(*pending, Trip.Status.IN_PROGRESS))
+    start = Q(pk__in=[trip.pk for trip in started], start_date__lte=today, end_date__gte=today,
+              status__in=pending)
+    if not (completed or started):
+        return
+    updated = Trip.objects.filter(finish | start).update(status=Case(
+        When(finish, then=Value(Trip.Status.COMPLETED)),
+        default=Value(Trip.Status.IN_PROGRESS),
+    ))
+    if updated == len(completed) + len(started):
+        for trip in completed:
+            trip.status = Trip.Status.COMPLETED
+        for trip in started:
+            trip.status = Trip.Status.IN_PROGRESS
+    else:
+        # A concurrent edit may have changed a trip's dates or status.
+        candidates = completed + started
+        statuses = dict(Trip.objects.filter(pk__in=[trip.pk for trip in candidates]).values_list('pk', 'status'))
+        for trip in candidates:
+            trip.status = statuses.get(trip.pk, trip.status)
+
+
 def sync_trip_statuses():
     """Moves trips along by date: started trips become In progress, finished trips become Completed.
     Cancelled and already-completed trips are left alone. Two UPDATE queries in total."""
-    from django.utils import timezone
-    today = timezone.localdate()
+    safe_date = datetime.now(dt_timezone.utc).date() - timedelta(days=1)
     active = Trip.objects.exclude(status__in=(Trip.Status.CANCELLED, Trip.Status.COMPLETED))
-    active.filter(end_date__lt=today).update(status=Trip.Status.COMPLETED)
-    active.filter(start_date__lte=today, end_date__gte=today).exclude(status=Trip.Status.IN_PROGRESS).update(status=Trip.Status.IN_PROGRESS)
+    active.filter(end_date__lt=safe_date).update(status=Trip.Status.COMPLETED)
+    active.filter(start_date__lte=safe_date, end_date__gte=safe_date).exclude(status=Trip.Status.IN_PROGRESS).update(status=Trip.Status.IN_PROGRESS)
 
 
 class Expense(models.Model):

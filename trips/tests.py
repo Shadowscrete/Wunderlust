@@ -993,3 +993,36 @@ class CoreHardeningTests(TestCase):
         notices_page = self.client.get(url, {'type': 'notification', 'page': 20}).context['page_obj']
         self.assertEqual(notices_page.paginator.count, 300)
         self.assertEqual(notices_page.object_list[-1]['item'].pk, notices[1].pk)
+
+
+class SeedDemoTests(TestCase):
+    def test_seed_demo_creates_accounts_and_trips_once(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        traveler = User.objects.create_user('test123', 'test123@example.com', 'Testing1!')
+        for _ in range(2):
+            call_command('seed_demo', stdout=StringIO())
+
+        admin = User.objects.get(username='admindemo')
+        buddy = User.objects.get(username='travelbuddy')
+        self.assertEqual(admin.role, User.Role.ADMINISTRATOR)
+        self.assertEqual(buddy.role, User.Role.TRAVELER)
+        traveler.refresh_from_db()
+        self.assertTrue(traveler.check_password('Testing1!'))
+        trips = Trip.objects.filter(owner=traveler).order_by('start_date')
+        self.assertEqual([trip.destination for trip in trips], ['Kyoto', 'Lisbon'])
+        kyoto, lisbon = trips
+        self.assertEqual(set(kyoto.group_trip.members.values_list('user__username', flat=True)), {'test123', 'travelbuddy'})
+        self.assertEqual(kyoto.expenses.count(), 3)
+        self.assertEqual(lisbon.expenses.count(), 1)
+        self.assertTrue(kyoto.itinerary_days.exists())
+        self.assertEqual(kyoto.checklist_items.filter(is_document=True).count(), 4)
+        for expense in kyoto.expenses.all():
+            self.assertEqual(sum(s.amount_in_trip_currency for s in expense.shares.all()), expense.amount_in_trip_currency)
+
+        self.client.force_login(buddy)
+        self.assertEqual(self.client.get(reverse('trip_detail', args=[kyoto.pk])).status_code, 200)
+        self.client.force_login(admin)
+        self.assertEqual(self.client.get(reverse('admin_users')).status_code, 200)

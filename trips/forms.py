@@ -53,6 +53,18 @@ class TripForm(forms.ModelForm):
         self.fields['end_date'].widget.attrs['min'] = today
         self.order_fields(['destination', 'country', 'start_date', 'end_date', 'has_ticket', 'flight_number', 'flight_date'])
 
+    def clean_places(self):
+        places = {}
+        for line in self.cleaned_data['places'].splitlines():
+            place = line.strip()
+            if place:
+                if len(place) > 172:
+                    raise forms.ValidationError('Each place can be up to 172 characters.')
+                places.setdefault(place.casefold(), place)
+        if len(places) > 30:
+            raise forms.ValidationError('Add up to 30 places.')
+        return list(places.values())
+
     def clean(self):
         cleaned = super().clean()
         start_date = cleaned.get('start_date')
@@ -111,14 +123,6 @@ class TripTravelInfoForm(forms.ModelForm):
         widgets = {'details': forms.Textarea(attrs={'rows': 3})}
 
 
-class CustomChecklistForm(forms.ModelForm):
-    class Meta:
-        model = Checklist
-        fields = ('title', 'quantity')
-        labels = {'title': 'Custom item', 'quantity': 'Amount'}
-        widgets = {'quantity': forms.NumberInput(attrs={'min': 1, 'step': 1})}
-
-
 class ChecklistRenameForm(forms.ModelForm):
     class Meta:
         model = Checklist
@@ -127,17 +131,17 @@ class ChecklistRenameForm(forms.ModelForm):
 
 class ChecklistQuantityForm(forms.ModelForm):
     MAX_QUANTITY = 999
+    quantity = forms.IntegerField(label='Amount', min_value=1, max_value=MAX_QUANTITY)
 
     class Meta:
         model = Checklist
         fields = ('quantity',)
-        widgets = {'quantity': forms.NumberInput(attrs={'min': 1, 'max': 999, 'step': 1})}
 
-    def clean_quantity(self):
-        quantity = self.cleaned_data['quantity']
-        if not 1 <= quantity <= self.MAX_QUANTITY:
-            raise forms.ValidationError(f'Enter an amount from 1 to {self.MAX_QUANTITY}.')
-        return quantity
+
+class CustomChecklistForm(ChecklistQuantityForm):
+    class Meta(ChecklistQuantityForm.Meta):
+        fields = ('title', 'quantity')
+        labels = {'title': 'Custom item'}
 
 
 class ActivityForm(forms.ModelForm):

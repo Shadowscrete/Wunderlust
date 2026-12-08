@@ -6,8 +6,8 @@ made for flights departing within a day of today.
 """
 import json
 import logging
-from datetime import date, timedelta
-from urllib.error import URLError
+from datetime import timedelta, timezone as dt_timezone
+from http.client import HTTPException
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -126,19 +126,18 @@ def get_flight_status(flight, *, rate_limit=None):
     if rate_limit and rate_limit():
         raise FlightLookupLimited('You have used your 20 live flight checks for today. Try again tomorrow.')
 
-    month_key = f'flight-status-usage:{date.today():%Y-%m}'
+    month_key = f'flight-status-usage:{timezone.now().astimezone(dt_timezone.utc):%Y-%m}'
     limit = int(getattr(settings, 'FLIGHT_API_MONTHLY_LIMIT', DEFAULT_MONTHLY_LIMIT))
-    used = cache.get(month_key, 0)
-    if used >= limit:
+    cache.add(month_key, 0, 32 * 24 * 3600)
+    if cache.incr(month_key) > limit:
         raise FlightStatusError('Live status checks for this month have been used up.')
-    cache.set(month_key, used + 1, 32 * 24 * 3600)
 
     base_url = getattr(settings, 'FLIGHT_API_BASE_URL', 'http://api.aviationstack.com/v1')
     query = urlencode({'access_key': api_key, 'flight_iata': flight.flight_number})
     try:
         with urlopen(f'{base_url}/flights?{query}', timeout=TIMEOUT_SECONDS) as response:
             payload = json.load(response)
-    except (URLError, TimeoutError, ValueError) as exc:
+    except (OSError, HTTPException, ValueError) as exc:
         logger.warning('AviationStack request failed for %s: %s', flight, exc)
         raise FlightStatusError('Could not reach the flight status service. Try again shortly.')
 

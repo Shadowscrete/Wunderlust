@@ -1,8 +1,10 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
+from http.client import IncompleteRead
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -665,12 +667,19 @@ class ExpenseFlowTests(TestCase):
         self.assertEqual(dict(expense.shares.values_list('user_id', 'amount_in_trip_currency')),
                          {self.owner.pk: Decimal('5.01'), self.member.pk: Decimal('5.00')})
         edit = reverse('expense_edit', args=[self.trip.pk, expense.pk])
+        self.assertEqual(self.client.post(edit, self.data).status_code, 302)
+        unrelated = User.objects.create_user('unrelated')
+        self.group.members.create(user=unrelated)
+        delete = reverse('expense_delete', args=[self.trip.pk, expense.pk])
+        self.client.force_login(unrelated)
         self.assertEqual(self.client.post(edit, self.data).status_code, 404)
+        self.assertEqual(self.client.post(delete).status_code, 404)
         self.client.force_login(self.owner)
         exact = dict(self.data, split='exact', **{f'exact_{self.member.pk}': '10.01'})
         self.assertEqual(self.client.post(edit, exact).status_code, 302)
         self.assertEqual(expense.shares.get().user, self.member)
-        self.assertEqual(self.client.post(reverse('expense_delete', args=[self.trip.pk, expense.pk])).status_code, 302)
+        self.client.force_login(self.member)
+        self.assertEqual(self.client.post(delete).status_code, 302)
         self.assertFalse(self.trip.expenses.exists())
 
     def test_automatic_rate_failure_and_saved_rate(self):
@@ -692,6 +701,30 @@ class ExpenseFlowTests(TestCase):
             self.assertEqual(fetch.call_count, 2)
         expense.refresh_from_db()
         self.assertEqual(expense.amount_in_trip_currency, 30)
+
+    def test_expense_fetches_rate_before_locking_trip(self):
+        from decimal import Decimal
+
+        from django.db.models import QuerySet
+
+        self.client.force_login(self.owner)
+        original_lock = QuerySet.select_for_update
+        calls = []
+
+        def lock(queryset, *args, **kwargs):
+            if queryset.model is Trip:
+                calls.append('lock')
+            return original_lock(queryset, *args, **kwargs)
+
+        def exchange_rate(*args):
+            calls.append('rate')
+            return Decimal('2')
+
+        with patch.object(QuerySet, 'select_for_update', lock), \
+                patch('trips.expense_forms.exchange_rate', side_effect=exchange_rate):
+            url = reverse('expense_add', args=[self.trip.pk])
+            self.assertEqual(self.client.post(url, dict(self.data, currency='EUR')).status_code, 302)
+        self.assertEqual(calls, ['rate', 'lock'])
 
 
     def test_settlements_and_departed_travelers(self):
@@ -747,3 +780,216 @@ class ExpenseFlowTests(TestCase):
         self.assertContains(self.client.get(export), "'=Formula")
         self.client.force_login(self.outsider)
         self.assertEqual(self.client.get(export).status_code, 404)
+
+class CoreHardeningTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.owner = User.objects.create_user('hardening-owner')
+        self.client.force_login(self.owner)
+        self.today = timezone.localdate()
+
+    def trip(self, start=None, end=None, **kwargs):
+        return Trip.objects.create(
+            owner=self.owner, destination='Kyoto', country='Japan',
+            start_date=start or self.today, end_date=end or self.today, **kwargs,
+        )
+
+    def test_trip_places_are_cleaned_and_bounded(self):
+        from .forms import TripForm
+
+        longest = 'x' * 172
+        data = {'destination': 'Kyoto', 'country': 'Japan', 'start_date': self.today,
+                'end_date': self.today + timedelta(days=1), 'has_ticket': 'no',
+                'generate_itinerary': 'on'}
+        for places, error in (
+            ('x' * 173, 'Each place can be up to 172 characters.'),
+            ('\n'.join(f'Place {i}' for i in range(31)), 'Add up to 30 places.'),
+        ):
+            with self.subTest(error=error):
+                form = TripForm(dict(data, places=places))
+                self.assertFalse(form.is_valid())
+                self.assertEqual(form.errors['places'], [error])
+        response = self.client.post(reverse('trip_create'), dict(data, places=f'  {longest}\n\nMarket\n market '))
+        self.assertEqual(response.status_code, 302)
+        trip = Trip.objects.get(owner=self.owner)
+        self.assertEqual(list(trip.places.values_list('name', flat=True)), [longest, 'Market'])
+        self.assertTrue(trip.itinerary_days.filter(activities__title=f'Explore {longest}').exists())
+
+    def test_utc_sync_and_viewer_local_completion(self):
+        from accounts.models import Profile
+
+        now = datetime(2026, 6, 15, 12, tzinfo=dt_timezone.utc)
+        Profile.objects.update_or_create(user=self.owner, defaults={'timezone': 'Pacific/Kiritimati'})
+        trip = self.trip(start=now.date() - timedelta(days=1), end=now.date())
+        with patch('trips.decorators._synced_on', None), patch('trips.decorators.datetime') as decorator_clock, \
+                patch('trips.models.datetime') as model_clock, patch('django.utils.timezone.now', return_value=now):
+            decorator_clock.now.return_value = model_clock.now.return_value = now
+            self.client.get(reverse('live_notification_count'))
+            self.assertTrue(cache.get(f'trip-status-sync-{now.date()}'))
+            trip.refresh_from_db()
+            self.assertEqual(trip.status, Trip.Status.IN_PROGRESS)
+            response = self.client.get(reverse('trip_detail', args=[trip.pk]))
+            self.assertEqual(response.context['trip'].status, Trip.Status.COMPLETED)
+            self.assertContains(response, 'Completed')
+            trip.refresh_from_db()
+            self.assertEqual(trip.status, Trip.Status.COMPLETED)
+
+    def test_ready_notice_is_sent_once_to_each_other_member(self):
+        from .models import GroupTrip
+
+        trip = self.trip()
+        group = GroupTrip.objects.create(trip=trip, created_by=self.owner)
+        members = [User.objects.create_user(name) for name in ('ready-a', 'ready-b')]
+        for member in members:
+            group.members.create(user=member)
+        item = trip.checklist_items.create(title='Passport', is_mandatory=True)
+        for _ in range(3):
+            self.assertEqual(self.client.post(reverse('checklist_toggle', args=[item.pk])).status_code, 302)
+        self.assertCountEqual(
+            Notification.objects.filter(trip=trip, title='A traveler is ready').values_list('user_id', flat=True),
+            [member.pk for member in members],
+        )
+
+    def test_custom_checklist_amount_bounds(self):
+        from .forms import CustomChecklistForm
+
+        for quantity in (0, 1000):
+            with self.subTest(quantity=quantity):
+                form = CustomChecklistForm({'title': 'Camera', 'quantity': quantity})
+                self.assertFalse(form.is_valid())
+                self.assertIn('quantity', form.errors)
+
+    @override_settings(FLIGHT_API_KEY='test')
+    def test_incomplete_flight_status_response_returns_502(self):
+        trip = self.trip()
+        flight = trip.flights.create(carrier_code='PR', number='102', flight_date=self.today)
+        with patch('trips.flight_status.urlopen', side_effect=IncompleteRead(b'partial')):
+            response = self.client.get(reverse('flight_status', args=[trip.pk, flight.pk]))
+        self.assertEqual(response.status_code, 502)
+        self.assertFalse(response.json()['ok'])
+
+    def test_trip_edit_warns_about_flights_and_keeps_them(self):
+        trip = self.trip(end=self.today + timedelta(days=3))
+        flight = trip.flights.create(carrier_code='PR', number='102', flight_date=trip.end_date)
+        trip.flights.create(carrier_code='PR', number='103', flight_date=self.today + timedelta(days=1))
+        response = self.client.post(reverse('trip_edit', args=[trip.pk]), {
+            'destination': trip.destination, 'country': trip.country, 'start_date': self.today,
+            'end_date': self.today, 'status': Trip.Status.PLANNING,
+        }, follow=True)
+        self.assertContains(response, '1 flight(s) are outside the new trip dates')
+        self.assertTrue(trip.flights.filter(pk=flight.pk).exists())
+
+    def test_dashboard_and_detail_query_counts(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from .models import GroupTrip
+
+        future = self.today + timedelta(days=3)
+        trips = [self.trip(start=future, end=future) for _ in range(5)]
+        for index, trip in enumerate(trips):
+            trip.itinerary_days.create(date=future).activities.create(title='Walk')
+            trip.checklist_items.create(title='Passport', is_document=True)
+            if index < 3:
+                group = GroupTrip.objects.create(trip=trip, created_by=self.owner)
+                group.members.create(user=self.owner)
+        for index in range(8):
+            trips[index % 5].travel_info.create(title=f'Note {index}', details='Station directions')
+
+        with patch('trips.decorators._synced_on', None):
+            with CaptureQueriesContext(connection) as dashboard:
+                response = self.client.get(reverse('traveler_dashboard'))
+            self.assertContains(response, 'Note 7')
+            with CaptureQueriesContext(connection) as detail:
+                response = self.client.get(reverse('trip_detail', args=[trips[0].pk]))
+            self.assertContains(response, 'Walk')
+        self.assertLessEqual(len(dashboard), 18)
+        self.assertLessEqual(len(detail), 24)
+
+    def test_trip_list_advances_in_one_update_and_preserves_terminal_statuses(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        yesterday = self.today - timedelta(days=1)
+        future = self.today + timedelta(days=3)
+        ended = self.trip(start=yesterday, end=yesterday)
+        started = self.trip(status=Trip.Status.READY)
+        cancelled = self.trip(start=yesterday, end=yesterday, status=Trip.Status.CANCELLED)
+        completed = self.trip(start=future, end=future, status=Trip.Status.COMPLETED)
+        with patch('trips.models.sync_trip_statuses'):
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(reverse('trip_list'))
+        actual = {trip.pk: trip.status for trip in response.context['trips']}
+        self.assertEqual(actual, {
+            ended.pk: Trip.Status.COMPLETED, started.pk: Trip.Status.IN_PROGRESS,
+            cancelled.pk: Trip.Status.CANCELLED, completed.pk: Trip.Status.COMPLETED,
+        })
+        self.assertEqual(sum(query['sql'].startswith('UPDATE "trips_trip"') for query in queries), 1)
+
+    def test_trip_sync_checks_shared_cache_once_per_utc_day(self):
+        now = datetime(2026, 6, 15, 23, 59, tzinfo=dt_timezone.utc)
+        tomorrow = now + timedelta(minutes=1)
+        with patch('trips.decorators._synced_on', None), patch('trips.decorators.datetime') as clock, \
+                patch('trips.decorators.cache.add', side_effect=[False, True]) as add, \
+                patch('trips.models.sync_trip_statuses') as sync:
+            url = reverse('trip_list')
+            clock.now.return_value = now
+            self.client.get(url)
+            self.client.get(url)
+            clock.now.return_value = tomorrow
+            self.client.get(url)
+            self.client.get(url)
+        self.assertEqual([call.args for call in add.call_args_list], [
+            (f'trip-status-sync-{now.date()}', True, 86400),
+            (f'trip-status-sync-{tomorrow.date()}', True, 86400),
+        ])
+        sync.assert_called_once_with()
+
+    @override_settings(FLIGHT_API_KEY='test', FLIGHT_API_MONTHLY_LIMIT=1)
+    def test_flight_quota_uses_utc_month_and_counts_failed_requests(self):
+        from accounts.models import Profile
+
+        now = datetime(2026, 6, 30, 12, tzinfo=dt_timezone.utc)
+        Profile.objects.update_or_create(user=self.owner, defaults={'timezone': 'Pacific/Kiritimati'})
+        trip = self.trip()
+        flight = trip.flights.create(carrier_code='PR', number='102', flight_date=now.date())
+        url = reverse('flight_status', args=[trip.pk, flight.pk])
+        with patch('django.utils.timezone.now', return_value=now), \
+                patch('trips.flight_status.urlopen', side_effect=IncompleteRead(b'partial')) as fetch:
+            self.assertEqual(self.client.get(url).status_code, 502)
+            self.assertIn('used up', self.client.get(url).json()['message'])
+        fetch.assert_called_once()
+        self.assertEqual(cache.get('flight-status-usage:2026-06'), 2)
+
+    def test_activity_feed_caps_each_source_and_excludes_out_of_range_activities(self):
+        from .models import Activity
+
+        trip = self.trip()
+        cutoff = self.today - timedelta(days=30)
+        first_day = trip.itinerary_days.create(date=cutoff)
+        last_day = trip.itinerary_days.create(date=self.today + timedelta(days=30))
+        too_new = trip.itinerary_days.create(date=last_day.date + timedelta(days=1))
+        too_old = trip.itinerary_days.create(date=cutoff - timedelta(days=1))
+        url = reverse('activity_list')
+        Activity.objects.bulk_create([
+            Activity(day=first_day, title='At cutoff'),
+            Activity(day=too_new, title='Beyond future limit'),
+            Activity(day=too_old, title='Beyond past limit'),
+        ])
+        page = self.client.get(url, {'type': 'log'}).context['page_obj']
+        self.assertEqual([entry['item'].title for entry in page.object_list], ['At cutoff'])
+        Activity.objects.bulk_create([
+            Activity(day=last_day, title=f'Upcoming walk {i}') for i in range(300)
+        ])
+        notices = Notification.objects.bulk_create([
+            Notification(user=self.owner, trip=trip, title=f'Notice {i}') for i in range(301)
+        ])
+        Notification.objects.filter(pk__in=[notice.pk for notice in notices]).update(
+            created_at=timezone.now() - timedelta(days=1),
+        )
+        page = self.client.get(url).context['page_obj']
+        self.assertEqual(page.paginator.count, 600)
+        self.assertEqual({entry['item'].day.date for entry in page.object_list}, {last_day.date})
+        notices_page = self.client.get(url, {'type': 'notification', 'page': 20}).context['page_obj']
+        self.assertEqual(notices_page.paginator.count, 300)
+        self.assertEqual(notices_page.object_list[-1]['item'].pk, notices[1].pk)

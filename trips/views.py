@@ -3,9 +3,10 @@ from datetime import datetime, time, timedelta
 from django.contrib import messages
 from django.contrib.auth import get_user_model
 from accounts.security import rate_limited
+from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Exists, OuterRef, Q, Sum
+from django.db.models import Count, Exists, F, OuterRef, Q, Sum
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -25,7 +26,7 @@ from .models import Activity, Checklist, ChecklistCheck, Flight, GroupMember, Gr
 from .trends import CITIES, destination_trends
 from .recommendations import ideas_for
 from .flight_status import FlightLookupLimited, FlightStatusError, get_flight_status, is_trackable
-from .models import create_trip_code, refresh_ready_status, trip_readiness
+from .models import advance_trip_status, advance_trip_statuses, create_trip_code, refresh_ready_status, trip_readiness
 from accounts.social import avatar_url_for, initials_for
 
 User = get_user_model()
@@ -49,9 +50,7 @@ def dashboard_home(request):
 @role_required(User.Role.TRAVELER)
 def traveler_dashboard(request):
     # Owned trips and accepted group memberships form the traveler's ORM scope.
-    trips = Trip.objects.filter(
-        Q(owner=request.user) | Q(group_trip__members__user=request.user)
-    ).distinct().select_related('owner').prefetch_related('itinerary_days__activities', 'checklist_items', 'travel_info')
+    trips = _accessible_trips(request.user)
     upcoming_trips = trips.filter(end_date__gte=timezone.localdate()).order_by('start_date')
     # Readiness is scoped to trips that are still ahead of the traveler.
     checklist_items = Checklist.objects.filter(trip__in=upcoming_trips)
@@ -68,9 +67,16 @@ def traveler_dashboard(request):
         day__trip__in=trips,
         day__date__gte=timezone.localdate(),
     ).select_related('day__trip').order_by('day__date', 'start_time')[:6]
-    group_memberships = GroupMember.objects.filter(user=request.user).select_related('group_trip__trip', 'group_trip__created_by')
-    travel_info = TravelInfo.objects.filter(Q(trip__in=upcoming_trips) | Q(trip__isnull=True)).exclude(category=TravelInfo.Category.FLIGHT).distinct()[:8]
-    dashboard_trips = list(upcoming_trips[:5])
+    group_memberships = GroupMember.objects.filter(user=request.user).select_related(
+        'group_trip__trip', 'group_trip__created_by',
+    ).annotate(member_count=Count('group_trip__members', distinct=True))
+    travel_info = TravelInfo.objects.filter(
+        Q(trip__in=upcoming_trips) | Q(trip__isnull=True),
+    ).exclude(category=TravelInfo.Category.FLIGHT).select_related('trip').distinct()[:8]
+    dashboard_trips = list(upcoming_trips.select_related('owner', 'group_trip').annotate(
+        day_count=Count('itinerary_days', distinct=True),
+    )[:5])
+    advance_trip_statuses(dashboard_trips)
     balances = trip_balances([trip.pk for trip in dashboard_trips], request.user.pk)
     for trip in dashboard_trips:
         trip.expense_balance = balances[trip.pk][request.user.pk]
@@ -193,6 +199,8 @@ def trip_list(request):
     trips = _accessible_trips(request.user).select_related('owner', 'group_trip').annotate(
         checklist_total=Count('checklist_items', distinct=True),
     ).order_by('start_date')
+    trips = list(trips)
+    advance_trip_statuses(trips)
     return render(request, 'dashboard/trip_list.html', {'trips': trips, 'invite_code': code, 'code_error': error})
 
 
@@ -223,7 +231,7 @@ def trip_create(request):
             trip = form.save(commit=False)
             trip.owner = request.user
             trip.save()
-            place_names = [line.strip() for line in form.cleaned_data['places'].splitlines() if line.strip()]
+            place_names = form.cleaned_data['places']
             TripPlace.objects.bulk_create([
                 TripPlace(trip=trip, name=name, visit_order=order)
                 for order, name in enumerate(place_names, start=1)
@@ -312,6 +320,11 @@ def trip_edit(request, trip_id):
                 ItineraryDay.objects.bulk_create(missing)
         _notify_group(trip, 'Trip details updated', f'{request.user.get_username()} updated the trip to {trip.destination}.', request.user.pk)
         messages.success(request, f'Trip updated. Itinerary days added: {len(missing)}. Removed: {removed}.')
+        outside = trip.flights.exclude(flight_date__range=(
+            trip.start_date - timedelta(days=1), trip.end_date + timedelta(days=1),
+        )).count()
+        if outside:
+            messages.warning(request, f'{outside} flight(s) are outside the new trip dates — review them in Travel info.')
         return redirect('trip_detail', trip_id=trip.pk)
     return render(request, 'dashboard/trip_form.html', {'form': form, 'trip': trip, 'editing': True, 'destination_currencies': COUNTRY_CURRENCY})
 
@@ -356,6 +369,7 @@ def flight_status(request, trip_id, flight_id):
 @role_required(User.Role.TRAVELER)
 def trip_detail(request, trip_id):
     trip = get_object_or_404(_accessible_trips(request.user).select_related('owner'), pk=trip_id)
+    advance_trip_status(trip)
     checklist = _with_my_ticks(trip.checklist_items.all(), request.user)
     documents = checklist.filter(is_document=True)
     essentials = checklist.filter(is_document=False)
@@ -578,7 +592,7 @@ def checklist_toggle(request, item_id):
     readiness = refresh_ready_status(trip)
     if trip.is_group_trip:
         me = next((row for row in readiness if row['user'].pk == request.user.pk), None)
-        if me and me['is_ready'] and is_checked:
+        if me and me['is_ready'] and is_checked and cache.add(f'ready-notified:{trip.pk}:{request.user.pk}', True, 86400):
             _notify_group(trip, 'A traveler is ready', f'{request.user.get_username()} has finished their checklist for {trip.destination}.', request.user.pk)
     if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
         # Background save from the trip page: send back fresh totals instead of reloading the page.
@@ -737,7 +751,8 @@ def trip_join(request, invite_code):
 
 @role_required(User.Role.TRAVELER)
 def activity_list(request):
-    cutoff = timezone.localdate() - timedelta(days=30)
+    today = timezone.localdate()
+    cutoff = today - timedelta(days=30)
     kind = request.GET.get('type', 'all')
     if kind not in ('all', 'log', 'notification'):
         kind = 'all'
@@ -745,8 +760,12 @@ def activity_list(request):
     entries = []
     if kind in ('all', 'log'):
         activities = Activity.objects.filter(
-            day__trip__in=_accessible_trips(request.user), day__date__gte=cutoff,
-        ).select_related('day__trip')
+            day__trip__in=_accessible_trips(request.user),
+            day__date__range=(cutoff, today + timedelta(days=30)),
+        ).select_related('day__trip').only(
+            'title', 'start_time', 'location', 'is_recommended',
+            'day__date', 'day__trip__destination', 'day__trip__country',
+        ).order_by('-day__date', F('start_time').desc(nulls_last=True), 'pk')[:300]
         for activity in activities:
             when = datetime.combine(activity.day.date, activity.start_time or time.min)
             entries.append({'kind': 'log', 'when': when, 'has_time': bool(activity.start_time), 'item': activity})
@@ -754,11 +773,12 @@ def activity_list(request):
         # Today's notifications live in the inbox; older ones are kept here.
         notifications = Notification.objects.filter(
             _notification_scope(request.user),
-            created_at__date__lt=timezone.localdate(),
+            created_at__date__lt=today,
             created_at__date__gte=cutoff,
-        ).select_related('trip')
-        for notification in _with_read_state(notifications, request.user):
-            notification.is_read = _is_read(notification)
+        ).select_related('trip').only(
+            'title', 'message', 'created_at', 'trip__destination',
+        ).order_by('-created_at', '-pk')[:300]
+        for notification in notifications:
             when = timezone.localtime(notification.created_at).replace(tzinfo=None)
             entries.append({'kind': 'notification', 'when': when, 'has_time': True, 'item': notification})
 

@@ -27,7 +27,7 @@
                         {% if show_shared_expenses %}<dl class="expense-breakdown" aria-label="Expense split">
                             {% for name, amount in entry.split_rows %}<div><dt>{{ name }}</dt><dd>{{ amount|floatformat:2 }} {{ trip.currency }}</dd></div>{% endfor %}
                         </dl>{% endif %}
-                        {% if request.user.pk == trip.owner_id or request.user.pk == entry.paid_by_id %}
+                        {% if request.user.pk == trip.owner_id or request.user.pk == entry.paid_by_id or request.user.pk == entry.created_by_id %}
                             <div class="expense-actions">
                                 <a class="button button-secondary button-small" href="{% url 'expense_edit' trip.pk entry.pk %}">Edit expense</a>
                                 <form method="post" action="{% url 'expense_delete' trip.pk entry.pk %}" data-confirm="Delete {{ entry.title }} from the expenses?">

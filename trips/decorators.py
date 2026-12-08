@@ -1,8 +1,10 @@
+from datetime import datetime, timezone as dt_timezone
 from functools import wraps
 from django.contrib.auth.decorators import login_required
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
-from django.utils import timezone
+
+_synced_on = None
 
 
 def role_required(*roles):
@@ -11,10 +13,14 @@ def role_required(*roles):
         @login_required
         @wraps(view_func)
         def wrapped(request, *args, **kwargs):
-            # cache.add succeeds only once per day, so trip statuses are refreshed daily without a per-request cost.
-            if cache.add(f'trip-status-sync-{timezone.localdate()}', True, 60 * 60 * 24):
-                from .models import sync_trip_statuses
-                sync_trip_statuses()
+            global _synced_on
+            utc_date = datetime.now(dt_timezone.utc).date()
+            if _synced_on != utc_date:
+                should_sync = cache.add(f'trip-status-sync-{utc_date}', True, 86400)
+                _synced_on = utc_date
+                if should_sync:
+                    from .models import sync_trip_statuses
+                    sync_trip_statuses()
             if request.user.role not in roles:
                 if request.user.role == request.user.Role.ADMINISTRATOR and request.user.Role.TRAVELER in roles:
                     from django.shortcuts import redirect

@@ -79,6 +79,8 @@ function assertJson(response) {
   }
 
   let latestRequest = 0;
+  const pollInterval = 60000;
+  let lastSuccessfulRefresh = 0;
   async function refreshNotificationCount() {
     if (!endpoint || !countBadge) return;
     const requestId = ++latestRequest;
@@ -95,6 +97,7 @@ function assertJson(response) {
       countBadge.textContent = String(data.count);
       countBadge.hidden = data.count === 0;
       renderNotifications(data.notifications || []);
+      lastSuccessfulRefresh = Date.now();
     } catch (err) {
       if (opened && requestId === latestRequest) showErrorToast(err, 'Could not refresh the inbox. Please reopen it to retry.');
     }
@@ -102,7 +105,14 @@ function assertJson(response) {
 
   document.getElementById('inbox-dropdown')?.addEventListener('inbox-open', refreshNotificationCount);
   refreshNotificationCount();
-  window.setInterval(refreshNotificationCount, 60000);
+  window.setInterval(() => {
+    if (!document.hidden) refreshNotificationCount();
+  }, pollInterval);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && Date.now() - lastSuccessfulRefresh > pollInterval) {
+      refreshNotificationCount();
+    }
+  });
 
   document.querySelectorAll('[data-copy-target]').forEach((button) => {
     button.addEventListener('click', async () => {
